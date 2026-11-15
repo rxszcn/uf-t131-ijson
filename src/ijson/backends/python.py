@@ -10,6 +10,15 @@ import codecs
 
 LEXEME_RE = re.compile(r'[a-z0-9eE\.\+-]+|\S')
 INTEGER_RE = re.compile(r'-?[0-9]+')
+# A proper prefix of a well-formed JSON number. Matches lexemes that can be
+# completed into a valid number by appending more characters, i.e. number
+# tokens truncated mid-way rather than genuinely invalid number shapes.
+# A bare minus sign qualifies; a leading dot or exponent (".5", "e3") does
+# not, as no JSON number can start with those.
+NUMBER_PREFIX_RE = re.compile(r'-?(?:[0-9]+(?:\.(?:[0-9]+)?)?(?:[eE][+-]?)?)?\Z')
+# A complete, well-formed JSON number. The structural checks below run first,
+# so this only has to decide between a complete number and a truncated prefix.
+NUMBER_RE = re.compile(r'-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\Z')
 UNARY_LEXEMES = set('[]{},')
 EOF = -1, None
 
@@ -19,6 +28,33 @@ class UnexpectedSymbol(common.JSONError):
         super(UnexpectedSymbol, self).__init__(
             'Unexpected symbol %r at %d' % (symbol, pos)
         )
+
+
+def unpack_message(message):
+    '''
+    Normalizes a message sent by the Lexer into a (pos, symbol, truncated)
+    triple. Regular lexemes arrive as (pos, symbol); lexemes cut off by the
+    end of the data source additionally carry a truncated=True flag.
+    '''
+    if len(message) == 3:
+        return message
+    pos, symbol = message
+    return pos, symbol, False
+
+
+def is_keyword_fragment(symbol):
+    '''True for a prefix of one of the JSON literal keywords.'''
+    return ('true'.startswith(symbol) or 'false'.startswith(symbol)
+            or 'null'.startswith(symbol))
+
+
+def is_truncated_number(symbol):
+    '''
+    True when `symbol` is a token cut off mid-number rather than a genuinely
+    invalid number shape: it must be extendable into a well-formed JSON number.
+    Keyword fragments are excluded so they keep their own classification.
+    '''
+    return not is_keyword_fragment(symbol) and bool(NUMBER_PREFIX_RE.match(symbol))
 
 
 @utils.coroutine
@@ -97,17 +133,26 @@ def Lexer(target):
                 send((discarded + pos, buf[pos:end + 1]))
                 pos = end + 1
             else:
+                truncated = False
                 while lexeme not in UNARY_LEXEMES and match.end() == len(buf):
                     try:
                         data = (yield)
                     except GeneratorExit:
                         data = ''
                     if not data:
+                        # The source is exhausted while the lexeme still
+                        # reaches the end of the buffer: it can't be extended
+                        # anymore, so mark it as truncated rather than silently
+                        # dropping that information before it reaches parse_value
+                        truncated = True
                         break
                     buf += data
                     match = LEXEME_RE.search(buf, pos)
                     lexeme = match.group()
-                send((discarded + match.start(), lexeme))
+                if truncated:
+                    send((discarded + match.start(), lexeme, True))
+                else:
+                    send((discarded + match.start(), lexeme))
                 pos = match.end()
         else:
             # Don't ask data from an already exhausted source
@@ -158,19 +203,21 @@ def parse_value(target, multivalue, use_float):
     pop = state_stack.pop
     push = state_stack.append
     send = target.send
-    prev_pos, prev_symbol = None, None
+    prev_pos, prev_symbol, prev_truncated = None, None, False
     to_number = common.integer_or_float if use_float else common.integer_or_decimal
     while True:
 
         if prev_pos is None:
-            pos, symbol = (yield)
-            if (pos, symbol) == EOF:
+            message = (yield)
+            if message == EOF:
                 if state_stack:
                     raise common.IncompleteJSONError('Incomplete JSON content')
                 break
+            pos, symbol, truncated = unpack_message(message)
         else:
             pos, symbol = prev_pos, prev_symbol
-            prev_pos, prev_symbol = None, None
+            truncated = prev_truncated
+            prev_pos, prev_symbol, prev_truncated = None, None, False
         try:
             state = state_stack[-1]
         except IndexError:
@@ -198,27 +245,29 @@ def parse_value(target, multivalue, use_float):
             # Array start
             elif symbol == '[':
                 send(('start_array', None))
-                pos, symbol = (yield)
-                if (pos, symbol) == EOF:
+                message = (yield)
+                if message == EOF:
                     raise common.IncompleteJSONError('Incomplete JSON content')
+                pos, symbol, _truncated = unpack_message(message)
                 if symbol == ']':
                     send(('end_array', None))
                     pop()
                 else:
-                    prev_pos, prev_symbol = pos, symbol
+                    prev_pos, prev_symbol, prev_truncated = pos, symbol, _truncated
                     push(_PARSE_ARRAY_ELEMENT_END)
                     push(_PARSE_VALUE)
             # Object start
             elif symbol == '{':
                 send(('start_map', None))
-                pos, symbol = (yield)
-                if (pos, symbol) == EOF:
+                message = (yield)
+                if message == EOF:
                     raise common.IncompleteJSONError('Incomplete JSON content')
+                pos, symbol, _truncated = unpack_message(message)
                 if symbol == '}':
                     send(('end_map', None))
                     pop()
                 else:
-                    prev_pos, prev_symbol = pos, symbol
+                    prev_pos, prev_symbol, prev_truncated = pos, symbol, _truncated
                     push(_PARSE_OBJECT_KEY)
             # A number
             else:
@@ -229,16 +278,41 @@ def parse_value(target, multivalue, use_float):
                 # JSON numbers can't start with a plus sign
                 if symbol[0] == '+':
                     raise common.JSONError(f'Invalid JSON number: {symbol}')
-                # Fractions need a leading digit and must be followed by a digit
+                # Fractions need a leading digit and must be followed by a digit.
+                # A dot at the very end of the data source means the fraction
+                # was cut off rather than being an invalid number shape; the
+                # truncated exception only applies to tokens that would
+                # otherwise be rejected, so complete numbers ending at EOF
+                # (which carry the flag too) are unaffected.
                 dot = symbol.find('.')
-                if dot != -1 and not (symbol[dot - 1:dot].isdigit() and symbol[dot + 1:dot + 2].isdigit()):
+                if dot != -1 and not (symbol[dot - 1:dot].isdigit() and
+                                      (symbol[dot + 1:dot + 2].isdigit() or truncated)):
                     raise common.JSONError('Invalid JSON number: %s' % (symbol,))
+                if truncated and not NUMBER_RE.match(symbol):
+                    # The lexeme was cut off by the end of the data source.
+                    # Keyword fragments (t, fals, ...) are handled by the
+                    # conversion path below; here only number-class lexemes
+                    # are classified: unfinished content (retry-able once more
+                    # data arrives) when the token can still be completed into
+                    # a valid number, a corrupted document otherwise.
+                    if is_truncated_number(symbol):
+                        raise common.IncompleteJSONError('Incomplete JSON content')
+                    if not is_keyword_fragment(symbol):
+                        raise UnexpectedSymbol(symbol, pos)
                 try:
                     number = to_number(symbol)
-                    if number == inf or number == neg_inf:
-                        raise common.JSONError("float overflow: %s" % (symbol,))
                 except:
-                    if 'true'.startswith(symbol) or 'false'.startswith(symbol) or 'null'.startswith(symbol):
+                    # Keyword fragments ("t", "fals", ...) are always
+                    # incomplete content; check this before the number-prefix
+                    # logic so truncated keywords keep their existing behavior
+                    if is_keyword_fragment(symbol):
+                        raise common.IncompleteJSONError('Incomplete JSON content')
+                    # A lexeme cut off by the end of the data source is
+                    # unfinished content (retry-able once more data arrives),
+                    # not a corrupted document -- but only while it is still a
+                    # valid prefix of a JSON number. Genuinely invalid shapes
+                    # such as "12-" stay invalid even at the stream's end.
+                    if truncated and is_truncated_number(symbol):
                         raise common.IncompleteJSONError('Incomplete JSON content')
                     # a well-formed integer that int() still refused is one
                     # longer than sys.get_int_max_str_digits(); let that
@@ -247,6 +321,12 @@ def parse_value(target, multivalue, use_float):
                         raise
                     raise UnexpectedSymbol(symbol, pos)
                 else:
+                    # The overflow check must live outside the try block:
+                    # raising inside it would be swallowed by the bare except
+                    # above and re-classified as an unexpected symbol, making
+                    # this branch unreachable.
+                    if number == inf or number == neg_inf:
+                        raise common.JSONError("float overflow: %s" % (symbol,))
                     send(('number', number))
                     pop()
 
@@ -254,9 +334,10 @@ def parse_value(target, multivalue, use_float):
             if symbol[0] != '"':
                 raise UnexpectedSymbol(symbol, pos)
             send(('map_key', parse_string(symbol)))
-            pos, symbol = (yield)
-            if (pos, symbol) == EOF:
+            message = (yield)
+            if message == EOF:
                 raise common.IncompleteJSONError('Incomplete JSON content')
+            pos, symbol, _truncated = unpack_message(message)
             if symbol != ':':
                 raise UnexpectedSymbol(symbol, pos)
             state_stack[-1] = _PARSE_OBJECT_END

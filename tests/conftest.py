@@ -1,5 +1,14 @@
 import enum
 import pathlib
+import sys
+
+# When ijson is pip-installed in editable mode pointing at a different working
+# copy, make sure these tests exercise this checkout rather than the installed
+# one. Inserting at runtime works even under "python -I", which ignores
+# PYTHONPATH, and is a no-op when the package is already importable from here.
+_REPO_SRC = str(pathlib.Path(__file__).resolve().parent.parent / "src")
+if _REPO_SRC not in sys.path:
+    sys.path.insert(0, _REPO_SRC)
 
 import ijson
 

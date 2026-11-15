@@ -2,6 +2,15 @@
 
 ## Development
 
+* The `python` backend now classifies number tokens cut off by the end of the
+  data source (e.g. `1e`, `1.`, a bare `-`) as `IncompleteJSONError` instead
+  of an unexpected symbol, matching the existing treatment of truncated
+  keywords. Genuinely invalid number shapes (e.g. `12-`, `.5`, `1.e5`) still
+  raise a non-incomplete `JSONError`, and numbers whose float conversion
+  overflows (e.g. `1e400` with `use_float=True`) now raise a dedicated,
+  identifiable `float overflow` `JSONError` rather than being swallowed into
+  an unexpected-symbol error. This makes the backend's
+  `incomplete_json_tokens_detection` capability match its actual behavior.
 * Fixed handling of integers longer than `sys.get_int_max_str_digits()`:
   the `yajl2_c` backend no longer crashes on them, and all backends
   now raise the `ValueError` produced by `int()` (#188).
